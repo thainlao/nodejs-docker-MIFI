@@ -1,0 +1,168 @@
+name: Node.js CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:  # Позволяет запускать вручную из UI
+
+jobs:
+  # Job 1: Линтинг кода
+  lint:
+    name: Code Linting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+  # Job 2: Тестирование на разных ОС
+  test:
+    name: Run Tests
+    needs: lint  # Зависит от успешного выполнения линтинга
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [16.x, 18.x, 20.x]
+    runs-on: ${{ matrix.os }}
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }} on ${{ matrix.os }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests with coverage
+        run: npm test
+
+      - name: Upload test coverage
+        uses: actions/upload-artifact@v3
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.node-version }}
+          path: coverage/
+
+  # Job 3: Сборка проекта
+  build:
+    name: Build Project
+    needs: test  # Зависит от успешного тестирования
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build project
+        run: npm run build
+
+      - name: Create Docker image
+        run: |
+          echo "Building Docker image..."
+          docker build -t github-actions-demo:${{ github.sha }} .
+
+      - name: Save Docker image as artifact
+        run: |
+          mkdir -p docker-images
+          docker save github-actions-demo:${{ github.sha }} -o docker-images/image.tar
+
+      - name: Upload Docker image artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: docker-image
+          path: docker-images/
+
+  # Job 4: Деплой на SSH хост (Render.com альтернатива)
+  deploy:
+    name: Deploy to SSH Host
+    needs: build  # Зависит от успешной сборки
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v3
+        with:
+          name: docker-image
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.7.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Deploy via SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          # Загрузка Docker образа
+          docker load -i docker-images/image.tar
+          
+          # SSH соединение и деплой
+          ssh -o StrictHostKeyChecking=no -p $SSH_PORT $SSH_USER@$SSH_HOST "
+            echo 'Stopping existing container...'
+            docker stop github-actions-app 2>/dev/null || true
+            docker rm github-actions-app 2>/dev/null || true
+            
+            echo 'Pulling latest changes...'
+            cd /opt/github-actions-app && git pull origin main
+            
+            echo 'Starting new container...'
+            docker run -d \
+              --name github-actions-app \
+              --restart unless-stopped \
+              -p 3000:3000 \
+              -e NODE_ENV=production \
+              github-actions-demo:${{ github.sha }}
+            
+            echo 'Cleaning up old images...'
+            docker image prune -f
+          "
+
+  # Job 5: Отправка уведомления
+  notification:
+    name: Send Notification
+    needs: [lint, test, build, deploy]
+    runs-on: ubuntu-latest
+    if: always()  # Всегда выполняется, даже если предыдущие jobs упали
+    
+    steps:
+      - name: Send Discord notification
+        uses: sarisia/actions-status-discord@v1
+        if: failure()
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "${{ github.repository }} - CI/CD Pipeline Failed"
+          description: "Pipeline failed on job: ${{ needs.*.result }}"
+          color: 0xff0000
+          url: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
